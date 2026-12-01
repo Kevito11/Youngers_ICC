@@ -51,36 +51,21 @@ export const handler = async (event) => {
     const genAI = new GoogleGenerativeAI(apiKey);
     const prompt = buildExtractionPrompt(rawText, registeredServers, rolesCatalog, attendingServers);
 
-    // Lista de modelos compatibles en orden de preferencia
-    const CANDIDATE_MODELS = [
-      'gemini-3.5-flash',
-      'gemini-3.5-flash-lite',
-      'gemini-flash-latest',
-      'gemini-3.8-flash'
-    ];
-
-    let result = null;
-    let lastError = null;
-
-    for (const modelName of CANDIDATE_MODELS) {
-      try {
-        const model = genAI.getGenerativeModel({
-          model: modelName,
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.1
-          }
-        });
-        result = await model.generateContent(prompt);
-        if (result) break;
-      } catch (err) {
-        lastError = err;
-        console.warn(`Modelo ${modelName} no disponible o falló:`, err.message);
+    const model = genAI.getGenerativeModel({
+      model: 'gemini-2.5-flash',
+      generationConfig: {
+        responseMimeType: 'application/json',
+        temperature: 0.1,
+        maxOutputTokens: 2048
       }
-    }
+    });
 
-    if (!result) {
-      throw lastError || new Error('No se pudo generar respuesta con ninguno de los modelos de Gemini.');
+    let result;
+    console.time('gemini-parse');
+    try {
+      result = await model.generateContent(prompt);
+    } finally {
+      console.timeEnd('gemini-parse');
     }
 
     const responseText = result.response.text();
@@ -111,78 +96,45 @@ export const handler = async (event) => {
 };
 
 /**
- * Diseña el System Prompt con las variables dinámicas de servidores y roles
+ * Diseña el prompt compacto con las variables dinámicas de servidores y roles
  */
 function buildExtractionPrompt(rawText, registeredServers = [], rolesCatalog = [], attendingServers = []) {
-  const simplifiedServers = registeredServers.map(s => ({
-    id: s.id,
-    name: s.name,
-    nickname: s.nickname || '',
-    role: s.role || ''
-  }));
+  // Priorizar la lista filtrada de asistentes del Paso 1 si está disponible
+  const serverSource = Array.isArray(attendingServers) && attendingServers.length > 0
+    ? attendingServers
+    : registeredServers;
 
-  const simplifiedRoles = (rolesCatalog || []).map(r => r.role);
-  const attendingNames = (attendingServers || []).map(s => s.name || s).join(', ');
+  const simplifiedServers = (serverSource || [])
+    .map(s => {
+      if (typeof s === 'string') {
+        const name = s.trim();
+        return name ? { name } : null;
+      }
+      if (!s) return null;
+      const entry = {};
+      if (s.id !== undefined && s.id !== null && s.id !== '') entry.id = s.id;
+      if (s.name) entry.name = s.name;
+      return Object.keys(entry).length > 0 ? entry : null;
+    })
+    .filter(Boolean);
 
-  return `Eres un extractor de datos JSON experto y preciso para logística de reuniones de jóvenes de iglesia (Youngers ICC).
+  const simplifiedRoles = (rolesCatalog || [])
+    .map(r => (typeof r === 'string' ? r : r?.role))
+    .filter(Boolean);
 
-Tu objetivo es leer el texto informal (que puede contener horas irregulares como "8:00 – 8:05 p. m.", párrafos multilínea, y listas de responsabilidades), identificar cada bloque de actividad y realizar FUZZY MATCHING inteligente para encontrar qué persona del array 'registeredServers' es la responsable, sin importar si usaron '@' o no.
-
-=== ARRAY DE SERVIDORES REGISTRADOS ===
-${JSON.stringify(simplifiedServers, null, 2)}
-
-=== CATÁLOGO DE ROLES VÁLIDOS ===
-${JSON.stringify(simplifiedRoles, null, 2)}
-
-${attendingNames ? `=== SERVIDORES QUE ASISTIRÁN CONFIRMADOS ===\n${attendingNames}\n` : ''}
-
-=== TEXTO A PROCESAR ===
+  return `Extrae datos del programa de jóvenes (Youngers ICC) en JSON válido.
+Servidores:${JSON.stringify(simplifiedServers)}
+Roles:${JSON.stringify(simplifiedRoles)}
+Texto:
 """
 ${rawText}
 """
-
-=== REGLAS ESTRICTAS DE EXTRACCIÓN ===
-1. Agrupa todo el texto que pertenece a cada bloque de tiempo.
-2. Identifica la hora ("time"), título de la actividad ("title"), y descripción técnica/reflexiva ("description").
-3. Para cada persona mencionada en el bloque (ej. "Michael Ovalles", "Jonatan Chez y Kevin Valdez", "Samuel Luciano"), haz coincidencia difusa (fuzzy matching) con 'registeredServers'.
-4. En el campo 'servers', coloca el 'id' del servidor registrado (o su 'name' si no tiene id o si es un invitado no registrado).
-5. En la sección final de *RESPONSABILIDADES* o Backstage (ej. "Proyección: Amelia Peralta", "Diapositiva: Noelia Peralta"), extrae las tareas en 'serverAssignments' mapeando el rol al catálogo más cercano (ej. "Multimedia y Proyección").
-6. Si detectas un predicador principal en una prédica o mensaje, colócalo en 'detectedPreacher'.
-7. Si hay personas que NO están en 'registeredServers' (ej. invitados), añádelas al array 'unregisteredServers'.
-
-DEBES DEVOLVER EXCLUSIVAMENTE UN OBJETO JSON VÁLIDO CON ESTA ESTRUCTURA:
-{
-  "activities": [
-    {
-      "time": "8:00 - 8:05 p. m.",
-      "title": "Bienvenida y oración",
-      "servers": ["ID_o_Nombre_Coincidente"],
-      "responsible": "Nombre o Nombres legibles",
-      "description": "Texto descriptivo, instrucciones o preguntas que acompañan al bloque"
-    }
-  ],
-  "serverAssignments": [
-    {
-      "role": "Multimedia y Proyección",
-      "serverId": "ID_o_vacio",
-      "serverName": "Nombre",
-      "status": "Confirmado",
-      "duties": "Tarea asignada"
-    }
-  ],
-  "detectedPreacher": "Nombre del predicador o vacío",
-  "suggestedSchedules": {
-    "prepTime": "6:00 pm – 8:00 pm",
-    "activityTime": "8:00 pm – 9:30 pm",
-    "teardownTime": "9:30 pm – 10:00 pm"
-  },
-  "unregisteredServers": [
-    {
-      "name": "Nombre no encontrado",
-      "suggestedRole": "Rol sugerido",
-      "suggestedDuties": "Tarea",
-      "detectedIn": "Bloque donde se detectó"
-    }
-  ]
-}`;
+Reglas:
+1. Agrupa cada bloque horario en "activities" (time, title, servers, responsible, description).
+2. Haz fuzzy matching de nombres contra Servidores (con o sin '@'). En "servers" usa el id (o name si no está registrado).
+3. Extrae tareas de RESPONSABILIDADES/Backstage en "serverAssignments" usando el rol más cercano de Roles.
+4. Si hay predicador/mensaje, pon su nombre en "detectedPreacher".
+5. Personas no encontradas en Servidores van en "unregisteredServers".
+Devuelve SOLO JSON con esta forma:
+{"activities":[{"time":"","title":"","servers":[""],"responsible":"","description":""}],"serverAssignments":[{"role":"","serverId":"","serverName":"","status":"Confirmado","duties":""}],"detectedPreacher":"","suggestedSchedules":{"prepTime":"6:00 pm – 8:00 pm","activityTime":"8:00 pm – 9:30 pm","teardownTime":"9:30 pm – 10:00 pm"},"unregisteredServers":[{"name":"","suggestedRole":"","suggestedDuties":"","detectedIn":""}]}`;
 }
