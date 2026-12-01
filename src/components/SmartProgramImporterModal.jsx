@@ -42,13 +42,18 @@ export default function SmartProgramImporterModal({
   });
 
   const overlayMouseDownRef = useRef(false);
+  const wasOpenRef = useRef(false);
 
-  // Inicialización al abrir el modal
+  // Inicialización únicamente al abrir el modal (evita reiniciar el progreso si cambia registeredServers al crear un colaborador)
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && !wasOpenRef.current) {
       setStep(1);
       setRawText('');
       setParsedResult(null);
+      setParseError(null);
+      setUnregisteredDecisions({});
+      setAssociatingServer(null);
+      setSelectedAssociateId({});
       setServerSearch('');
       setServerFilterGroup('all');
 
@@ -86,6 +91,7 @@ export default function SmartProgramImporterModal({
       setSelectedServerIds(preselected);
       setCustomGuestServers(guests);
     }
+    wasOpenRef.current = isOpen;
   }, [isOpen, currentActivity, registeredServers]);
 
   // Servidores registrados ordenados alfabéticamente
@@ -246,6 +252,25 @@ export default function SmartProgramImporterModal({
     };
     if (onAddServer) {
       onAddServer(newServer);
+    }
+    setSelectedServerIds(prev => {
+      const next = new Set(prev);
+      next.add(newServer.id);
+      return next;
+    });
+    if (parsedResult) {
+      const targetLower = unreg.name.toLowerCase();
+      setParsedResult(prev => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          serverAssignments: (prev.serverAssignments || []).map(asg =>
+            asg.serverName && asg.serverName.toLowerCase() === targetLower
+              ? { ...asg, serverId: newServer.id, serverName: newServer.name }
+              : asg
+          )
+        };
+      });
     }
     setUnregisteredDecisions(prev => ({
       ...prev,
