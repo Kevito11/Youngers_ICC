@@ -51,23 +51,49 @@ export const handler = async (event) => {
     const genAI = new GoogleGenerativeAI(apiKey);
     const prompt = buildExtractionPrompt(rawText, registeredServers, rolesCatalog, attendingServers);
 
-    const modelName = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-    const model = genAI.getGenerativeModel({
-      model: modelName,
-      generationConfig: {
-        responseMimeType: 'application/json',
-        temperature: 0.1,
-        maxOutputTokens: 2048
-      }
-    });
+    const primaryModel = (process.env.GEMINI_MODEL || 'gemini-3.8-flash').trim();
+    const candidateModels = [...new Set([
+      primaryModel,
+      'gemini-3.8-flash-lite',
+      'gemini-flash-latest'
+    ])];
 
-    let result;
+    let result = null;
+    let lastError = null;
+    let usedModel = primaryModel;
+
     console.time('gemini-parse');
     try {
-      result = await model.generateContent(prompt);
+      for (const modelName of candidateModels) {
+        try {
+          const model = genAI.getGenerativeModel({
+            model: modelName,
+            generationConfig: {
+              responseMimeType: 'application/json',
+              temperature: 0.1,
+              maxOutputTokens: 3072
+            }
+          });
+          result = await model.generateContent(prompt);
+          usedModel = modelName;
+          break;
+        } catch (err) {
+          lastError = err;
+          const msg = err?.message || '';
+          const isFallbackable = /503|429|404|Service Unavailable|high demand|overloaded|not found/i.test(msg);
+          console.warn(`Modelo ${modelName} falló:`, msg);
+          if (!isFallbackable) break;
+        }
+      }
     } finally {
       console.timeEnd('gemini-parse');
     }
+
+    if (!result) {
+      throw lastError || new Error('No se pudo generar respuesta con Gemini AI.');
+    }
+
+    console.log(`Programa procesado con modelo: ${usedModel}`);
 
     const responseText = result.response.text();
     

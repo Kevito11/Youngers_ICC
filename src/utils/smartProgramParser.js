@@ -9,14 +9,13 @@
  */
 
 const NETLIFY_FUNCTION_URL = '/.netlify/functions/parseProgram';
-const VITE_API_KEY = (import.meta.env.VITE_GEMINI_API_KEY || '').trim();
+const VITE_API_KEY = (typeof import.meta !== 'undefined' && import.meta?.env?.VITE_GEMINI_API_KEY ? import.meta.env.VITE_GEMINI_API_KEY : '').trim();
 
 // Modelos activos de Gemini en orden de preferencia
 const GEMINI_MODELS = [
-  'gemini-3.5-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-flash-latest',
-  'gemini-3.8-flash'
+  'gemini-3.8-flash',
+  'gemini-3.8-flash-lite',
+  'gemini-flash-latest'
 ];
 
 /**
@@ -375,6 +374,337 @@ async function callNetlifyFunction(payload) {
 /**
  * Función principal: Envía la petición a Gemini
  */
+
+/**
+ * =========================================================================
+ * HEURISTIC TIME-BLOCK PARSER (Resilient without strict AI requirement)
+ * =========================================================================
+ */
+
+/**
+ * Normaliza nombres para comparación difusa
+ */
+function normalizeStr(str) {
+  if (!str) return '';
+  return str
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * 1. Parseo Basado en Bloques de Tiempo (Programa)
+ * No depende de saltos de línea (\n). Usa patrones de tiempo como anclas.
+ * Agrupa todo el texto hasta el siguiente bloque o sección de responsabilidades.
+ */
+export function extractProgramBlocks(rawText) {
+  if (!rawText || typeof rawText !== 'string') return [];
+
+  // Cortar la sección de responsabilidades antes de parsear las tareas del programa
+  const respSplit = rawText.split(/(?:\*+\s*)?(?:RESPONSABILIDADES|3\.\s*Distribuci[oó]n de roles)/i);
+  const programText = respSplit[0];
+
+  // Regex universal de ancla de tiempo:
+  // Detecta formatos con o sin am/pm: '8:00 – 8:05 p. m.', '7:00 – 7:05', '9:00 a 9:20 pm'
+  const timeAnchorRegex = /(?:^|\n|\s)(\d{1,2}:\d{2})\s*(?:[–—\-]|a)\s*(\d{1,2}:\d{2})(?:\s*(a\.?\s*m\.?|p\.?\s*m\.?))?/gi;
+
+  const anchors = [];
+  let match;
+
+  while ((match = timeAnchorRegex.exec(programText)) !== null) {
+    anchors.push({
+      fullMatch: match[0],
+      startTime: match[1],
+      endTime: match[2],
+      period: match[3],
+      startIndex: match.index,
+      endIndex: timeAnchorRegex.lastIndex
+    });
+  }
+
+  if (anchors.length === 0) {
+    return [];
+  }
+
+  const blocks = [];
+
+  for (let i = 0; i < anchors.length; i++) {
+    const curr = anchors[i];
+    const next = anchors[i + 1];
+
+    const blockTextStart = curr.endIndex;
+    const blockTextEnd = next ? next.startIndex : programText.length;
+
+    let contentAfterTime = programText.substring(blockTextStart, blockTextEnd).trim();
+    // Limpiar separadores iniciales comunes tras la hora (| o -)
+    contentAfterTime = contentAfterTime.replace(/^[\s|:–—\-]+/, '').trim();
+
+    const periodClean = (curr.period || 'pm').replace(/\s+/g, '').replace(/\./g, '').toLowerCase();
+    const startTimeFormatted = `${curr.startTime} ${periodClean}`;
+    const endTimeFormatted = `${curr.endTime} ${periodClean}`;
+    const timeFormatted = `${startTimeFormatted} – ${endTimeFormatted}`;
+
+    // Extraer título limpio de la primera línea / frase
+    const firstLine = contentAfterTime.split(/\r?\n/)[0].trim();
+    let title = firstLine;
+
+    if (title.includes('|')) {
+      title = title.split('|')[0].trim();
+    }
+    if (title.includes(' - (')) {
+      title = title.split(' - (')[0].trim();
+    } else if (title.includes(' - ')) {
+      const parts = title.split(' - ');
+      if (parts[0].trim().length >= 4) {
+        title = parts[0].trim();
+      }
+    }
+
+    if (title.toLowerCase().startsWith('alabanza:')) {
+      title = 'Alabanza';
+    } else if (title.includes('.') && !title.toLowerCase().startsWith('http')) {
+      const beforeDot = title.split('.')[0].trim();
+      if (beforeDot.length < 55) {
+        title = beforeDot;
+      }
+    }
+
+    title = title.replace(/^[\s|\-:•]+/, '').replace(/[\s|\-:•]+$/, '').trim();
+
+    // Detectar si hay un encargado explícito dentro del texto del bloque
+    let inBlockResponsible = '';
+    const respPatterns = [
+      /(?:predicador|oraci[oó]n de bienvenida|responsable|dirige|alabanza|encargado)\s*:\s*([^.\n;]+)/i
+    ];
+    for (const pat of respPatterns) {
+      const rMatch = contentAfterTime.match(pat);
+      if (rMatch) {
+        inBlockResponsible = rMatch[1].trim();
+        break;
+      }
+    }
+
+    blocks.push({
+      id: `step-${i + 1}`,
+      time: timeFormatted,
+      timeRange: timeFormatted,
+      startTime: startTimeFormatted,
+      endTime: endTimeFormatted,
+      title: title || 'Actividad del programa',
+      description: contentAfterTime,
+      responsible: inBlockResponsible || 'Por designar',
+      completed: false
+    });
+  }
+
+  return blocks;
+}
+
+/**
+ * 2. Extracción de Roles y Servidores (Responsabilidades)
+ * Detecta la palabra clave *RESPONSABILIDADES* e ignora el programa anterior.
+ * Parsea pares 'Rol: Servidor1, Servidor2' ya sea en una o múltiples líneas.
+ */
+export function extractResponsibilities(rawText) {
+  if (!rawText || typeof rawText !== 'string') return [];
+
+  const respMatch = rawText.match(/(?:\*+\s*)?RESPONSABILIDADES(?:\s*\*+)?/i);
+  if (!respMatch) return [];
+
+  const respSection = rawText.slice(respMatch.index + respMatch[0].length).trim();
+  // Busca patrones 'Rol: Personas.' soportando acentos y caracteres especiales
+  const roleRegex = /(?:^|[.\n;])\s*([A-Za-záéíóúÁÉÍÓÚñÑ0-9\s/&+\-_()]+?)\s*:\s*([^.\n;]+)/g;
+
+  const assignments = [];
+  let match;
+
+  while ((match = roleRegex.exec(respSection)) !== null) {
+    const rawRole = match[1].trim();
+    const rawPersons = match[2].trim();
+
+    if (!rawRole || !rawPersons) continue;
+
+    // Dividir servidores por comas, 'y', 'e', '&', '/'
+    const personsList = rawPersons
+      .split(/(?:,|\s+y\s+|\s+e\s+|&|\/)\s*/i)
+      .map(p => p.trim())
+      .filter(p => p.length > 1);
+
+    assignments.push({
+      role: rawRole,
+      assignedText: rawPersons,
+      persons: personsList
+    });
+  }
+
+  return assignments;
+}
+
+/**
+ * Cruce de datos: Asigna las responsabilidades extraídas a los bloques del programa
+ * y empareja los nombres con los servidores confirmados en el estado de la aplicación.
+ */
+export function matchProgramWithResponsibilities(blocks, responsibilities, confirmedServers = []) {
+  return blocks.map(block => {
+    let matchedResponsible = block.responsible !== 'Por designar' ? block.responsible : '';
+    let matchedServers = [];
+
+    const blockTitleNorm = normalizeStr(block.title);
+    const blockDescNorm = normalizeStr(block.description);
+
+    for (const resp of responsibilities) {
+      const roleNorm = normalizeStr(resp.role);
+
+      const isMatch = 
+        blockTitleNorm.includes(roleNorm) || 
+        roleNorm.includes(blockTitleNorm) ||
+        blockDescNorm.includes(roleNorm) ||
+        (roleNorm.includes('mensaje') && blockTitleNorm.includes('mensaje')) ||
+        (roleNorm.includes('predic') && blockTitleNorm.includes('mensaje')) ||
+        (roleNorm.includes('alabanza') && blockTitleNorm.includes('alabanza')) ||
+        (roleNorm.includes('oracion') && blockTitleNorm.includes('oracion')) ||
+        (roleNorm.includes('reto') && blockTitleNorm.includes('reto')) ||
+        (roleNorm.includes('anuncio') && blockTitleNorm.includes('anuncio'));
+
+      if (isMatch) {
+        if (!matchedResponsible || matchedResponsible === 'Por designar') {
+          matchedResponsible = resp.assignedText;
+        }
+
+        resp.persons.forEach(personName => {
+          const foundServer = findMatchingServer(personName, confirmedServers);
+          if (foundServer && !matchedServers.some(s => s.id === foundServer.id)) {
+            matchedServers.push(foundServer);
+          }
+        });
+      }
+    }
+
+    return {
+      ...block,
+      responsible: matchedResponsible || 'Por designar',
+      matchedServers: matchedServers
+    };
+  });
+}
+
+/**
+ * Parser heurístico determinista y autónomo sin necesidad de IA externa
+ */
+export function parseSmartProgramHeuristic(rawText, attendingServers = [], allRegisteredServers = [], rolesCatalog = []) {
+  if (!rawText || typeof rawText !== 'string' || !rawText.trim()) {
+    return {
+      success: false,
+      error: 'El texto ingresado está vacío.'
+    };
+  }
+
+  const rawBlocks = extractProgramBlocks(rawText);
+  if (rawBlocks.length === 0) {
+    return {
+      success: false,
+      error: 'No se detectaron marcas de tiempo (ej. 8:00 – 8:05 p. m.) en el programa.'
+    };
+  }
+
+  const responsibilities = extractResponsibilities(rawText);
+  const serverPool = (attendingServers && attendingServers.length > 0) ? attendingServers : allRegisteredServers;
+  const programSteps = matchProgramWithResponsibilities(rawBlocks, responsibilities, serverPool);
+
+  const serverAssignments = [];
+  const unregisteredServers = [];
+  const registeredMatchedIds = new Set();
+
+  responsibilities.forEach(resp => {
+    resp.persons.forEach(personName => {
+      const matched = findMatchingServer(personName, allRegisteredServers || []);
+
+      if (matched) {
+        registeredMatchedIds.add(matched.id);
+        serverAssignments.push({
+          role: resp.role,
+          serverId: matched.id,
+          serverName: matched.name,
+          status: 'Confirmado',
+          duties: resp.role
+        });
+      } else {
+        unregisteredServers.push({
+          name: personName,
+          suggestedRole: resp.role,
+          suggestedDuties: resp.role,
+          detectedIn: `Responsabilidades: ${resp.role}`
+        });
+        serverAssignments.push({
+          role: resp.role,
+          serverId: '',
+          serverName: personName,
+          status: 'Por confirmar',
+          duties: resp.role
+        });
+      }
+    });
+  });
+
+  // Integrar servidores confirmados asistentes no asignados a tareas específicas
+  if (Array.isArray(attendingServers) && attendingServers.length > 0) {
+    attendingServers.forEach(srv => {
+      const alreadyPresent = serverAssignments.some(asg => 
+        (srv.id && asg.serverId === srv.id) || 
+        (asg.serverName && asg.serverName.toLowerCase() === (srv.name || '').toLowerCase())
+      );
+      if (!alreadyPresent) {
+        serverAssignments.push({
+          role: srv.role || 'Servidor de Apoyo General',
+          serverId: srv.id || '',
+          serverName: srv.name || 'Servidor Confirmado',
+          status: 'Confirmado',
+          duties: 'Equipo de apoyo logístico del servicio'
+        });
+      }
+    });
+  }
+
+  // Detección del predicador principal
+  let detectedPreacher = '';
+  const preacherResp = responsibilities.find(r => 
+    /mensaje|predicad|palabra/i.test(r.role)
+  );
+  if (preacherResp && preacherResp.persons.length > 0) {
+    detectedPreacher = preacherResp.persons[0];
+  } else {
+    const preacherBlock = programSteps.find(b => 
+      /mensaje|predica/i.test(b.title) || /predicador/i.test(b.description)
+    );
+    if (preacherBlock) {
+      const pMatch = preacherBlock.description.match(/predicador\s*:\s*([^.\n;]+)/i);
+      if (pMatch) detectedPreacher = pMatch[1].trim();
+    }
+  }
+
+  const firstBlock = programSteps[0];
+  const lastBlock = programSteps[programSteps.length - 1];
+  const suggestedSchedules = {
+    activityTime: `${firstBlock?.startTime || '8:00 pm'} – ${lastBlock?.endTime || '9:30 pm'}`,
+    prepTime: '6:30 pm – 8:00 pm',
+    teardownTime: `${lastBlock?.endTime || '9:30 pm'} – 10:00 pm`
+  };
+
+  return {
+    success: true,
+    programSteps,
+    serverAssignments,
+    detectedPreacher,
+    suggestedSchedules,
+    unregisteredServers,
+    unregisteredRoles: [],
+    rawLineCount: rawText.split(/\r?\n/).filter(Boolean).length
+  };
+}
+
 export async function parseSmartProgramText(text, attendingServers = [], allRegisteredServers = [], rolesCatalog = []) {
   if (!text || typeof text !== 'string' || !text.trim()) {
     return {
@@ -524,7 +854,17 @@ export async function parseSmartProgramText(text, attendingServers = [], allRegi
       rawLineCount: text.split(/\r?\n/).filter(Boolean).length
     };
   } catch (error) {
-    console.error('Error al procesar programa:', error);
+    console.error('Error al procesar programa con Gemini AI, intentando fallback heurístico:', error);
+    try {
+      const fallbackResult = parseSmartProgramHeuristic(text, attendingServers, allRegisteredServers, rolesCatalog);
+      if (fallbackResult && fallbackResult.success && fallbackResult.programSteps && fallbackResult.programSteps.length > 0) {
+        console.log('⚡ Programa rescatado mediante parser heurístico local tras fallo de Gemini AI.');
+        return fallbackResult;
+      }
+    } catch (heuristicErr) {
+      console.warn('Fallback heurístico también falló:', heuristicErr);
+    }
+
     return {
       success: false,
       error: error.message || 'Error inesperado al conectar con el servicio de análisis de Gemini.'
